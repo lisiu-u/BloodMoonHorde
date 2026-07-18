@@ -1,0 +1,82 @@
+package pl.horde;
+
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextDecoration;
+import org.bukkit.Bukkit;
+import org.bukkit.entity.Player;
+import org.bukkit.scoreboard.*;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+
+public class BoardManager {
+
+    private final HordePlugin plugin;
+    private final Map<UUID, Scoreboard> boards = new HashMap<>();
+
+    public BoardManager(HordePlugin plugin) {
+        this.plugin = plugin;
+    }
+
+    public void updateAll() {
+        if (!plugin.getConfig().getBoolean("scoreboard.enabled", true)) return;
+        for (Player p : plugin.getHordeWorld().getPlayers()) {
+            update(p);
+        }
+    }
+
+    public void update(Player p) {
+        Scoreboard board = boards.computeIfAbsent(p.getUniqueId(),
+                id -> Bukkit.getScoreboardManager().getNewScoreboard());
+
+        Objective obj = board.getObjective("horde");
+        if (obj == null) {
+            obj = board.registerNewObjective("horde", Criteria.DUMMY,
+                    Component.text("☠ HORDA ☠", NamedTextColor.DARK_RED, TextDecoration.BOLD));
+            obj.setDisplaySlot(DisplaySlot.SIDEBAR);
+        }
+
+        // wyczysc stare wpisy
+        for (String entry : board.getEntries()) board.resetScores(entry);
+
+        long day = plugin.getCurrentDay();
+        long left = plugin.getDaysUntilHorde();
+        HordeManager hm = plugin.getHordeManager();
+
+        int line = 7;
+        setLine(obj, line--, "§7─────────────");
+        setLine(obj, line--, "§fDzien: §e" + day);
+        if (hm.isHordeActive()) {
+            setLine(obj, line--, "§4☠ HORDA TRWA! ☠");
+            setLine(obj, line--, "§fHorda: §c#" + hm.getActiveHordeNumber());
+            setLine(obj, line--, "§fPozostalo: §c" + hm.getRemainingCount() + "§7/§c" + hm.getTotalMobs());
+        } else if (left == 0) {
+            setLine(obj, line--, "§4⚠ Horda DZIS w nocy!");
+            setLine(obj, line--, "§fNadchodzi: §c#" + plugin.getHordeNumber());
+        } else {
+            setLine(obj, line--, "§fDo hordy: §c" + left + (left == 1 ? " dzien" : " dni"));
+            setLine(obj, line--, "§fNastepna: §c#" + plugin.getHordeNumber());
+        }
+        setLine(obj, line, "§7─────────────§r");
+
+        p.setScoreboard(board);
+    }
+
+    private void setLine(Objective obj, int score, String text) {
+        obj.getScore(text).setScore(score);
+    }
+
+    public void clear(Player p) {
+        boards.remove(p.getUniqueId());
+        p.setScoreboard(Bukkit.getScoreboardManager().getMainScoreboard());
+    }
+
+    public void clearAll() {
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            p.setScoreboard(Bukkit.getScoreboardManager().getMainScoreboard());
+        }
+        boards.clear();
+    }
+}

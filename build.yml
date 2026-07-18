@@ -1,0 +1,282 @@
+package pl.horde;
+
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextDecoration;
+import net.kyori.adventure.title.Title;
+import org.bukkit.*;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.attribute.AttributeInstance;
+import org.bukkit.entity.*;
+import org.bukkit.metadata.FixedMetadataValue;
+import org.bukkit.scheduler.BukkitTask;
+
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.ThreadLocalRandom;
+
+public class HordeManager {
+
+    public static final String HORDE_TAG = "bloodmoon_horde_mob";
+
+    private final HordePlugin plugin;
+    private final Set<UUID> hordeMobs = new HashSet<>();
+
+    private boolean hordeActive = false;
+    private int hordeNumber = 0;
+    private int mobsToSpawn = 0;
+    private int totalMobs = 0;
+    private BukkitTask spawnTask;
+    private BukkitTask retargetTask;
+    private boolean warnedToday = false;
+    private long lastWarnDay = -1;
+    private long lastHordeDay = -1;
+    private long forcedSkipDays = 0;
+
+    public HordeManager(HordePlugin plugin) {
+        this.plugin = plugin;
+    }
+
+    /** Wywolywane co sekunde z glownego schedulera */
+    public void tick() {
+        World world = plugin.getHordeWorld();
+        long time = world.getTime();
+        long day = plugin.getCurrentDay();
+
+        // Ostrzezenie dzien przed horda
+        int warnBefore = plugin.getConfig().getInt("warn-days-before", 1);
+        if (!hordeActive && plugin.getDaysUntilHorde() == warnBefore
+                && warnBefore > 0 && lastWarnDay != day && time > 1000 && time < 1200) {
+            lastWarnDay = day;
+            broadcast(Component.text("⚠ Horda nadejdzie jutro w nocy! Przygotuj obrone bazy!", NamedTextColor.GOLD));
+        }
+
+        // Start hordy
+        long startTick = plugin.getConfig().getLong("horde-start-tick", 13000);
+        if (!hordeActive && plugin.getDaysUntilHorde() == 0 && day != lastHordeDay && time >= startTick) {
+            startHorde(plugin.getHordeNumber());
+            lastHordeDay = day;
+        }
+
+        // Koniec o swicie
+        if (hordeActive && plugin.getConfig().getBoolean("despawn-at-dawn", true) && time < startTick && time > 0 && time < 12000) {
+            stopHorde(true);
+            broadcast(Component.text("☀ Swit! Horda sie wycofuje...", NamedTextColor.YELLOW));
+        }
+    }
+
+    public void startHorde(int number) {
+        if (hordeActive) return;
+        Location base = plugin.getBaseLocation();
+        if (base == null) {
+            broadcast(Component.text("Horda nie moze zaatakowac - baza nie jest ustawiona! (/horde setbase)", NamedTextColor.RED));
+            return;
+        }
+
+        hordeActive = true;
+        hordeNumber = number;
+
+        int baseMobs = plugin.getConfig().getInt("base-mobs", 10);
+        int perHorde = plugin.getConfig().getInt("mobs-per-horde", 6);
+        int maxMobs = plugin.getConfig().getInt("max-mobs", 80);
+        totalMobs = Math.min(maxMobs, baseMobs + (number - 1) * perHorde);
+        mobsToSpawn = totalMobs;
+
+        // Efekty startu
+        if (plugin.getConfig().getBoolean("title-on-start", true)) {
+            Title title = Title.title(
+                    Component.text("☠ HORDA #" + number + " ☠", NamedTextColor.DARK_RED, TextDecoration.BOLD),
+                    Component.text("Bron swojej bazy!", NamedTextColor.RED),
+                    Title.Times.times(Duration.ofMillis(500), Duration.ofSeconds(4), Duration.ofSeconds(1)));
+            base.getWorld().getPlayers().forEach(p -> p.showTitle(title));
+        }
+        if (plugin.getConfig().getBoolean("sound-on-start", true)) {
+            base.getWorld().getPlayers().forEach(p ->
+                    p.playSound(p.getLocation(), Sound.EVENT_RAID_HORN, 2f, 0.7f));
+        }
+        if (plugin.getConfig().getBoolean("thunder-on-start", true)) {
+            base.getWorld().strikeLightningEffect(base);
+        }
+        broadcast(Component.text("☠ Horda #" + number + " (" + totalMobs + " mobow) atakuje baze!", NamedTextColor.DARK_RED));
+
+        // Fale spawnu
+        long waveInterval = plugin.getConfig().getLong("spawn-wave-interval-ticks", 100);
+        spawnTask = Bukkit.getScheduler().runTaskTimer(plugin, this::spawnWave, 0L, waveInterval);
+
+        // Co 5s odswiezaj cel mobow (ida na baze / atakuja graczy w poblizu)
+        retargetTask = Bukkit.getScheduler().runTaskTimer(plugin, this::retargetMobs, 40L, 100L);
+    }
+
+    private void spawnWave() {
+        if (!hordeActive) return;
+        Location base = plugin.getBaseLocation();
+        if (base == null || base.getWorld().getPlayers().isEmpty()) return;
+
+        int maxAlive = plugin.getConfig().getInt("max-alive", 25);
+        int perWave = plugin.getConfig().getInt("mobs-per-wave", 5);
+
+        cleanupDead();
+        int alive = hordeMobs.size();
+
+        int canSpawn = Math.min(perWave, Math.min(mobsToSpawn, maxAlive - alive));
+        for (int i = 0; i < canSpawn; i++) {
+            spawnHordeMob(base);
+            mobsToSpawn--;
+        }
+
+        if (mobsToSpawn <= 0 && hordeMobs.isEmpty()) {
+            stopHorde(false);
+            broadcast(Component.text("✔ Horda #" + hordeNumber + " pokonana! Do nastepnej: "
+                    + plugin.getIntervalDays() + " dni.", NamedTextColor.GREEN));
+        }
+    }
+
+    private void spawnHordeMob(Location base) {
+        ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        int rMin = plugin.getConfig().getInt("spawn-radius-min", 25);
+        int rMax = plugin.getConfig().getInt("spawn-radius-max", 40);
+
+        double angle = rnd.nextDouble() * Math.PI * 2;
+        double dist = rnd.nextDouble(rMin, rMax + 1);
+        double x = base.getX() + Math.cos(angle) * dist;
+        double z = base.getZ() + Math.sin(angle) * dist;
+        World w = base.getWorld();
+        int y = w.getHighestBlockYAt((int) x, (int) z) + 1;
+        Location spawnLoc = new Location(w, x, y, z);
+
+        EntityType type = pickMobType();
+        Entity e = w.spawnEntity(spawnLoc, type);
+        if (!(e instanceof Mob mob)) { e.remove(); return; }
+
+        applyScaling(mob);
+        mob.setMetadata(HORDE_TAG, new FixedMetadataValue(plugin, hordeNumber));
+        mob.setRemoveWhenFarAway(false);
+        mob.setPersistent(true);
+        if (mob instanceof Zombie z2) z2.setShouldBurnInDay(false);
+        if (mob instanceof AbstractSkeleton sk) sk.setShouldBurnInDay(false);
+        mob.customName(Component.text("Horda #" + hordeNumber, NamedTextColor.DARK_RED));
+        mob.setCustomNameVisible(false);
+
+        hordeMobs.add(mob.getUniqueId());
+        sendMobToBase(mob);
+    }
+
+    private EntityType pickMobType() {
+        var section = plugin.getConfig().getConfigurationSection("mob-types");
+        List<EntityType> pool = new ArrayList<>();
+        if (section != null) {
+            for (String key : section.getKeys(false)) {
+                int fromHorde = section.getInt(key, 1);
+                if (hordeNumber >= fromHorde) {
+                    try {
+                        pool.add(EntityType.valueOf(key.toUpperCase(Locale.ROOT)));
+                    } catch (IllegalArgumentException ignored) {
+                        plugin.getLogger().warning("Nieznany typ moba w config: " + key);
+                    }
+                }
+            }
+        }
+        if (pool.isEmpty()) pool.add(EntityType.ZOMBIE);
+        return pool.get(ThreadLocalRandom.current().nextInt(pool.size()));
+    }
+
+    private void applyScaling(Mob mob) {
+        double extraHp = plugin.getConfig().getDouble("extra-health-per-horde", 2.0) * (hordeNumber - 1);
+        double dmgPct = plugin.getConfig().getDouble("extra-damage-percent-per-horde", 10) * (hordeNumber - 1) / 100.0;
+        double speed = plugin.getConfig().getDouble("base-speed-multiplier", 1.05)
+                + plugin.getConfig().getDouble("speed-per-horde", 0.03) * (hordeNumber - 1);
+
+        AttributeInstance hp = mob.getAttribute(Attribute.MAX_HEALTH);
+        if (hp != null) {
+            hp.setBaseValue(hp.getBaseValue() + extraHp);
+            mob.setHealth(hp.getValue());
+        }
+        AttributeInstance dmg = mob.getAttribute(Attribute.ATTACK_DAMAGE);
+        if (dmg != null) dmg.setBaseValue(dmg.getBaseValue() * (1 + dmgPct));
+        AttributeInstance spd = mob.getAttribute(Attribute.MOVEMENT_SPEED);
+        if (spd != null) spd.setBaseValue(spd.getBaseValue() * speed);
+        AttributeInstance follow = mob.getAttribute(Attribute.FOLLOW_RANGE);
+        if (follow != null) follow.setBaseValue(128);
+    }
+
+    /** Mob idzie na baze; jesli w poblizu jest gracz - atakuje go */
+    private void retargetMobs() {
+        Location base = plugin.getBaseLocation();
+        if (base == null) return;
+        cleanupDead();
+        for (UUID id : new ArrayList<>(hordeMobs)) {
+            Entity e = Bukkit.getEntity(id);
+            if (e instanceof Mob mob && mob.isValid()) {
+                Player nearest = nearestPlayer(mob.getLocation(), 24);
+                if (nearest != null) {
+                    mob.setTarget(nearest);
+                } else if (mob.getTarget() == null || !mob.getTarget().isValid()) {
+                    sendMobToBase(mob);
+                }
+            }
+        }
+    }
+
+    private void sendMobToBase(Mob mob) {
+        Location base = plugin.getBaseLocation();
+        if (base == null) return;
+        Player atBase = nearestPlayer(base, 32);
+        if (atBase != null) {
+            mob.setTarget(atBase);
+        } else {
+            mob.getPathfinder().moveTo(base, 1.1);
+        }
+    }
+
+    private Player nearestPlayer(Location loc, double radius) {
+        Player best = null;
+        double bestDist = radius * radius;
+        for (Player p : loc.getWorld().getPlayers()) {
+            if (p.getGameMode() == GameMode.CREATIVE || p.getGameMode() == GameMode.SPECTATOR) continue;
+            double d = p.getLocation().distanceSquared(loc);
+            if (d < bestDist) { bestDist = d; best = p; }
+        }
+        return best;
+    }
+
+    private void cleanupDead() {
+        hordeMobs.removeIf(id -> {
+            Entity e = Bukkit.getEntity(id);
+            return e == null || e.isDead() || !e.isValid();
+        });
+    }
+
+    public void stopHorde(boolean removeMobs) {
+        hordeActive = false;
+        mobsToSpawn = 0;
+        if (spawnTask != null) { spawnTask.cancel(); spawnTask = null; }
+        if (retargetTask != null) { retargetTask.cancel(); retargetTask = null; }
+        if (removeMobs) {
+            for (UUID id : hordeMobs) {
+                Entity e = Bukkit.getEntity(id);
+                if (e != null) e.remove();
+            }
+        }
+        hordeMobs.clear();
+    }
+
+    public void onHordeMobDeath(UUID id) {
+        hordeMobs.remove(id);
+        if (hordeActive && mobsToSpawn <= 0 && hordeMobs.isEmpty()) {
+            stopHorde(false);
+            broadcast(Component.text("✔ Horda #" + hordeNumber + " pokonana!", NamedTextColor.GREEN));
+        }
+    }
+
+    private void broadcast(Component msg) {
+        plugin.getHordeWorld().getPlayers().forEach(p -> p.sendMessage(msg));
+        Bukkit.getConsoleSender().sendMessage(msg);
+    }
+
+    // --- Gettery do scoreboardu / komend ---
+    public boolean isHordeActive() { return hordeActive; }
+    public int getActiveHordeNumber() { return hordeNumber; }
+    public int getAliveCount() { cleanupDead(); return hordeMobs.size(); }
+    public int getRemainingCount() { cleanupDead(); return hordeMobs.size() + mobsToSpawn; }
+    public int getTotalMobs() { return totalMobs; }
+}

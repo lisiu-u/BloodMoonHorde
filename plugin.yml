@@ -1,0 +1,108 @@
+package pl.horde;
+
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.plugin.java.JavaPlugin;
+
+public class HordePlugin extends JavaPlugin {
+
+    private HordeManager hordeManager;
+    private BoardManager boardManager;
+    private Location baseLocation;
+
+    @Override
+    public void onEnable() {
+        saveDefaultConfig();
+        loadBase();
+
+        hordeManager = new HordeManager(this);
+        boardManager = new BoardManager(this);
+
+        HordeCommand cmd = new HordeCommand(this);
+        getCommand("horde").setExecutor(cmd);
+        getCommand("horde").setTabCompleter(cmd);
+
+        Bukkit.getPluginManager().registerEvents(new HordeListener(this), this);
+
+        // Glowny "tick" pluginu - co sekunde sprawdza czas swiata
+        Bukkit.getScheduler().runTaskTimer(this, () -> {
+            hordeManager.tick();
+            boardManager.updateAll();
+        }, 20L, 20L);
+
+        getLogger().info("BloodMoonHorde wlaczony!");
+    }
+
+    @Override
+    public void onDisable() {
+        if (hordeManager != null) hordeManager.stopHorde(true);
+        if (boardManager != null) boardManager.clearAll();
+    }
+
+    public World getHordeWorld() {
+        World w = Bukkit.getWorld(getConfig().getString("world", "world"));
+        return w != null ? w : Bukkit.getWorlds().get(0);
+    }
+
+    /** Numer aktualnego dnia (zaczynajac od 1) */
+    public long getCurrentDay() {
+        return getHordeWorld().getFullTime() / 24000L + 1;
+    }
+
+    public int getIntervalDays() {
+        return Math.max(1, getConfig().getInt("horde-interval-days", 7));
+    }
+
+    /** Ile pelnych dni zostalo do nocy hordy (0 = horda dzisiaj w nocy) */
+    public long getDaysUntilHorde() {
+        long day = getCurrentDay();
+        int interval = getIntervalDays();
+        long rem = day % interval;
+        return rem == 0 ? 0 : interval - rem;
+    }
+
+    /** Numer nadchodzacej/trwajacej hordy (1, 2, 3...) - do skalowania */
+    public int getHordeNumber() {
+        long day = getCurrentDay();
+        int interval = getIntervalDays();
+        return (int) ((day + interval - 1) / interval);
+    }
+
+    // --- Baza ---
+    public Location getBaseLocation() {
+        return baseLocation;
+    }
+
+    public void setBaseLocation(Location loc) {
+        this.baseLocation = loc;
+        FileConfiguration c = getConfig();
+        c.set("base.world", loc.getWorld().getName());
+        c.set("base.x", loc.getX());
+        c.set("base.y", loc.getY());
+        c.set("base.z", loc.getZ());
+        saveConfig();
+    }
+
+    private void loadBase() {
+        FileConfiguration c = getConfig();
+        if (c.contains("base.world")) {
+            World w = Bukkit.getWorld(c.getString("base.world"));
+            if (w != null) {
+                baseLocation = new Location(w,
+                        c.getDouble("base.x"),
+                        c.getDouble("base.y"),
+                        c.getDouble("base.z"));
+            }
+        }
+    }
+
+    public HordeManager getHordeManager() {
+        return hordeManager;
+    }
+
+    public BoardManager getBoardManager() {
+        return boardManager;
+    }
+}
